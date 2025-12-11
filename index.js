@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import crypto from 'crypto';
 import { spawn } from 'child_process';
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, ListObjectsV2Command, DeleteObjectsCommand } from '@aws-sdk/client-s3';
 import { createReadStream, unlinkSync, mkdirSync, existsSync, statSync } from 'fs';
 import { basename } from 'path';
 
@@ -20,7 +20,8 @@ const {
   S3_PREFIX = 'camera-recordings',
   // Recording settings
   SEGMENT_DURATION_SECONDS = '3600', // 1 hour default
-  DELETE_AFTER_UPLOAD = 'true'
+  DELETE_AFTER_UPLOAD = 'true',
+  S3_RETENTION_DAYS = '365' // Days to keep recordings in S3
 } = process.env;
 
 let ffmpegProcess = null;
@@ -160,6 +161,72 @@ async function uploadToS3(filePath) {
   }
 }
 
+// Clean up old recordings from S3 based on retention policy
+async function cleanupOldRecordings() {
+  if (!s3Client) {
+    return;
+  }
+
+  const retentionDays = parseInt(S3_RETENTION_DAYS, 10);
+  if (retentionDays <= 0) {
+    console.log('[CLEANUP] Retention disabled (S3_RETENTION_DAYS <= 0)');
+    return;
+  }
+
+  const cutoffDate = new Date();
+  cutoffDate.setDate(cutoffDate.getDate() - retentionDays);
+
+  console.log(`[CLEANUP] Checking for recordings older than ${retentionDays} days (before ${cutoffDate.toISOString()})...`);
+
+  try {
+    let continuationToken;
+    let totalDeleted = 0;
+
+    do {
+      // List objects in the bucket with our prefix
+      const listResponse = await s3Client.send(new ListObjectsV2Command({
+        Bucket: S3_BUCKET,
+        Prefix: S3_PREFIX + '/',
+        ContinuationToken: continuationToken
+      }));
+
+      if (!listResponse.Contents || listResponse.Contents.length === 0) {
+        break;
+      }
+
+      // Find objects older than retention period
+      const objectsToDelete = listResponse.Contents
+        .filter(obj => obj.LastModified && obj.LastModified < cutoffDate)
+        .map(obj => ({ Key: obj.Key }));
+
+      if (objectsToDelete.length > 0) {
+        // Delete old objects in batches (S3 allows max 1000 per request)
+        const batchSize = 1000;
+        for (let i = 0; i < objectsToDelete.length; i += batchSize) {
+          const batch = objectsToDelete.slice(i, i + batchSize);
+
+          await s3Client.send(new DeleteObjectsCommand({
+            Bucket: S3_BUCKET,
+            Delete: { Objects: batch }
+          }));
+
+          totalDeleted += batch.length;
+        }
+      }
+
+      continuationToken = listResponse.IsTruncated ? listResponse.NextContinuationToken : undefined;
+    } while (continuationToken);
+
+    if (totalDeleted > 0) {
+      console.log(`[CLEANUP] ✓ Deleted ${totalDeleted} old recording(s)`);
+    } else {
+      console.log('[CLEANUP] No old recordings to delete');
+    }
+  } catch (error) {
+    console.error('[CLEANUP] ✗ Failed to clean up old recordings:', error.message);
+  }
+}
+
 // Custom error class for stream not found
 class StreamNotFoundError extends Error {
   constructor(message) {
@@ -281,11 +348,16 @@ async function recordingLoop(initialRtspUrl) {
     try {
       await recordSegment(rtspUrl, outputFile, durationSeconds);
 
-      // Upload completed segment in background
+      // Upload completed segment and cleanup old recordings in background
       if (!isShuttingDown) {
-        uploadToS3(outputFile).catch(err => {
-          console.error('Background upload error:', err.message);
-        });
+        (async () => {
+          try {
+            await uploadToS3(outputFile);
+            await cleanupOldRecordings();
+          } catch (err) {
+            console.error('Background upload/cleanup error:', err.message);
+          }
+        })();
       }
     } catch (error) {
       if (isShuttingDown) continue;
@@ -364,6 +436,7 @@ async function main() {
   if (s3Client) {
     console.log(`S3 bucket: ${S3_BUCKET}`);
     console.log(`S3 prefix: ${S3_PREFIX}`);
+    console.log(`S3 retention: ${S3_RETENTION_DAYS} days`);
   }
   console.log('');
 

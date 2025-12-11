@@ -23,6 +23,7 @@ ENV NODE_ENV=production
 ENV OUTPUT_DIR=/app/recordings
 ENV SEGMENT_DURATION_SECONDS=3600
 ENV DELETE_AFTER_UPLOAD=true
+ENV S3_RETENTION_DAYS=365
 
 # Run as non-root user for security
 RUN addgroup -g 1001 -S appgroup && \

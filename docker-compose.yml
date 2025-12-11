@@ -23,6 +23,7 @@ services:
       # Recording settings
       - SEGMENT_DURATION_SECONDS=${SEGMENT_DURATION_SECONDS:-3600}
       - DELETE_AFTER_UPLOAD=${DELETE_AFTER_UPLOAD:-true}
+      - S3_RETENTION_DAYS=${S3_RETENTION_DAYS:-365}
     volumes:
       # Optional: persist recordings locally as backup
       - ./recordings:/app/recordings
