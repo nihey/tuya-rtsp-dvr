@@ -1,7 +1,7 @@
 FROM node:22-alpine
 
-# Install ffmpeg
-RUN apk add --no-cache ffmpeg
+# Install ffmpeg and tini (proper init for signal handling)
+RUN apk add --no-cache ffmpeg tini
 
 # Create app directory
 WORKDIR /app
@@ -31,6 +31,11 @@ RUN addgroup -g 1001 -S appgroup && \
 
 USER appuser
 
+# Use SIGTERM for graceful shutdown (default for docker stop)
+STOPSIGNAL SIGTERM
+
+# Use tini as init to properly forward signals to Node.js
+ENTRYPOINT ["/sbin/tini", "--"]
+
 # Start the application
 CMD ["node", "index.js"]
-

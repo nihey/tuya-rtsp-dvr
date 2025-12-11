@@ -2,7 +2,7 @@ import 'dotenv/config';
 import crypto from 'crypto';
 import { spawn } from 'child_process';
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
-import { createReadStream, unlinkSync, mkdirSync, existsSync } from 'fs';
+import { createReadStream, unlinkSync, mkdirSync, existsSync, statSync } from 'fs';
 import { basename } from 'path';
 
 const {
@@ -108,10 +108,25 @@ function generateFilename() {
   return `${OUTPUT_DIR}/recording_${timestamp}.mp4`;
 }
 
+// Check if file exists and has content
+function fileExistsWithContent(filePath) {
+  try {
+    const stats = statSync(filePath);
+    return stats.size > 0;
+  } catch {
+    return false;
+  }
+}
+
 // Upload file to S3
 async function uploadToS3(filePath) {
   if (!s3Client) {
     console.log('S3 not configured, skipping upload.');
+    return false;
+  }
+
+  if (!filePath || !fileExistsWithContent(filePath)) {
+    console.log('No valid file to upload.');
     return false;
   }
 
@@ -240,26 +255,33 @@ async function recordingLoop(rtspUrl) {
 
 // Graceful shutdown handler
 function setupGracefulShutdown() {
-  const shutdown = async () => {
+  const shutdown = async (signal) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
 
-    console.log('\n\n=== Shutting down gracefully ===');
+    console.log(`\n\n=== Shutting down gracefully (${signal}) ===`);
+
+    // Capture the current output file BEFORE stopping (it gets nulled on close)
+    const fileToUpload = currentOutputFile;
 
     await stopRecording();
 
-    // Upload the final segment if it exists
-    if (currentOutputFile) {
+    // Upload the final segment if it exists and has content
+    if (fileToUpload && fileExistsWithContent(fileToUpload)) {
       console.log('Uploading final segment...');
-      await uploadToS3(currentOutputFile);
+      await uploadToS3(fileToUpload);
+    } else {
+      console.log('No final segment to upload.');
     }
 
     console.log('Shutdown complete.');
     process.exit(0);
   };
 
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  // Handle common termination signals
+  process.on('SIGINT', () => shutdown('SIGINT'));   // Ctrl-C
+  process.on('SIGTERM', () => shutdown('SIGTERM')); // Docker stop, kill
+  process.on('SIGHUP', () => shutdown('SIGHUP'));   // Terminal closed
 }
 
 // Ensure output directory exists
