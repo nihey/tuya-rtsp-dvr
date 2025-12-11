@@ -410,10 +410,26 @@ function setupGracefulShutdown() {
     process.exit(0);
   };
 
+  // Wrapper to keep the process alive while async shutdown runs
+  // Without this, Node.js may exit before the upload completes
+  const handleSignal = (signal) => {
+    // Keep event loop alive with a timer that we'll never reach
+    const keepAlive = setInterval(() => {}, 1000 * 60 * 60);
+
+    shutdown(signal)
+      .catch((err) => {
+        console.error('Shutdown error:', err.message);
+      })
+      .finally(() => {
+        clearInterval(keepAlive);
+        process.exit(0);
+      });
+  };
+
   // Handle common termination signals
-  process.on('SIGINT', () => shutdown('SIGINT'));   // Ctrl-C
-  process.on('SIGTERM', () => shutdown('SIGTERM')); // Docker stop, kill
-  process.on('SIGHUP', () => shutdown('SIGHUP'));   // Terminal closed
+  process.on('SIGINT', () => handleSignal('SIGINT'));   // Ctrl-C
+  process.on('SIGTERM', () => handleSignal('SIGTERM')); // Docker stop, kill
+  process.on('SIGHUP', () => handleSignal('SIGHUP'));   // Terminal closed
 }
 
 // Ensure output directory exists
