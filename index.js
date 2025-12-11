@@ -160,6 +160,14 @@ async function uploadToS3(filePath) {
   }
 }
 
+// Custom error class for stream not found
+class StreamNotFoundError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'StreamNotFoundError';
+  }
+}
+
 // Record a single segment
 function recordSegment(rtspUrl, outputFile, durationSeconds) {
   return new Promise((resolve, reject) => {
@@ -167,6 +175,7 @@ function recordSegment(rtspUrl, outputFile, durationSeconds) {
     console.log(`Duration: ${durationSeconds} seconds (${(durationSeconds / 3600).toFixed(1)} hours)`);
 
     currentOutputFile = outputFile;
+    let stderrOutput = '';
 
     ffmpegProcess = spawn('ffmpeg', [
       '-rtsp_transport', 'tcp',
@@ -179,13 +188,34 @@ function recordSegment(rtspUrl, outputFile, durationSeconds) {
       '-y', // Overwrite output file
       outputFile
     ], {
-      stdio: ['pipe', 'inherit', 'inherit']
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+
+    // Capture stderr to detect stream errors
+    ffmpegProcess.stderr.on('data', (data) => {
+      const text = data.toString();
+      stderrOutput += text;
+      // Print ffmpeg output
+      process.stderr.write(data);
+    });
+
+    // Pipe stdout
+    ffmpegProcess.stdout.on('data', (data) => {
+      process.stdout.write(data);
     });
 
     ffmpegProcess.on('close', (code) => {
       const wasShuttingDown = isShuttingDown;
       ffmpegProcess = null;
       currentOutputFile = null;
+
+      // Check for 404 Stream Not Found error
+      if (stderrOutput.includes('404 Not Found') ||
+          stderrOutput.includes('Stream not found') ||
+          stderrOutput.includes('404 Stream Not Found')) {
+        reject(new StreamNotFoundError('RTSP stream not found (404)'));
+        return;
+      }
 
       if (code === 0 || code === 255 || wasShuttingDown) {
         console.log(`[${new Date().toISOString()}] Segment saved: ${outputFile}`);
@@ -227,9 +257,23 @@ function stopRecording() {
   });
 }
 
+// Get fresh RTSP URL (with new access token)
+async function refreshRtspUrl() {
+  console.log('\n[REFRESH] Getting new access token...');
+  const accessToken = await getAccessToken();
+  console.log('[REFRESH] Access token obtained.');
+
+  console.log(`[REFRESH] Getting new RTSP URL for device: ${DEVICE_ID}...`);
+  const streamInfo = await getCameraRTSPUrl(DEVICE_ID, accessToken);
+  console.log('[REFRESH] New RTSP URL obtained.');
+
+  return streamInfo.url;
+}
+
 // Main recording loop
-async function recordingLoop(rtspUrl) {
+async function recordingLoop(initialRtspUrl) {
   const durationSeconds = parseInt(SEGMENT_DURATION_SECONDS, 10);
+  let rtspUrl = initialRtspUrl;
 
   while (!isShuttingDown) {
     const outputFile = generateFilename();
@@ -244,7 +288,23 @@ async function recordingLoop(rtspUrl) {
         });
       }
     } catch (error) {
-      if (!isShuttingDown) {
+      if (isShuttingDown) continue;
+
+      // Handle 404 Stream Not Found - refresh RTSP URL
+      if (error instanceof StreamNotFoundError) {
+        console.error(`\n[ERROR] ${error.message}`);
+        console.log('[RECOVERY] RTSP stream expired, refreshing URL...');
+
+        try {
+          rtspUrl = await refreshRtspUrl();
+          console.log('[RECOVERY] Successfully obtained new RTSP URL, resuming recording...');
+          continue; // Immediately retry with new URL
+        } catch (refreshError) {
+          console.error('[RECOVERY] Failed to refresh RTSP URL:', refreshError.message);
+          console.log('[RECOVERY] Retrying in 10 seconds...');
+          await new Promise(r => setTimeout(r, 10000));
+        }
+      } else {
         console.error('Recording error:', error.message);
         console.log('Retrying in 5 seconds...');
         await new Promise(r => setTimeout(r, 5000));
