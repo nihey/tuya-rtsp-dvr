@@ -1,4 +1,4 @@
-FROM node:22-alpine
+FROM node:22.23.4-alpine
 
 # Install ffmpeg and tini (proper init for signal handling)
 RUN apk add --no-cache ffmpeg tini
